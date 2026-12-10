@@ -1,0 +1,10 @@
+{
+  "name": "Tesorería",
+  "short_name": "Tesorería",
+  "description": "Control compartido de fondos e ingresos y gastos",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f7f2",
+  "theme_color": "#116b60",
+  "icons": []
+}
