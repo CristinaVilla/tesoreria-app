@@ -53,6 +53,42 @@
   width: 100%;
   justify-content: center;
 }
+
+
+/* Recuperación de contraseña */
+.auth-card .alert {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.auth-card .text-button {
+  display: block;
+  text-align: center;
+  color: #116b60;
+  font-size: 11px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.auth-card .text-button:hover {
+  color: #0b584f;
+  text-decoration: underline;
+}
+
+.auth-card input {
+  min-height: 40px;
+}
+
+@media (max-width: 480px) {
+  .auth-card {
+    padding: 24px 20px;
+  }
+
+  .auth-card h1 {
+    font-size: 21px;
+  }
+}
+
 @media(max-width:760px){
   .activity-grid{grid-template-columns:1fr}
   .filter-row-wrap{align-items:flex-start}

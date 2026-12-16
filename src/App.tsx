@@ -1,3 +1,4 @@
+
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { supabase, isConfigured } from './lib/supabase';
 import { dateLabel, money, today } from './lib/format';
@@ -12,6 +13,7 @@ import {
 
 type Tab = 'dashboard' | 'income' | 'expense' | 'activities' | 'accounts';
 type StatusFilter = 'POSTED' | 'VOID';
+type AuthMode = 'in' | 'up' | 'forgot';
 
 const tabs = [
   { id: 'dashboard' as const, label: 'Resumen', icon: LayoutDashboard },
@@ -42,12 +44,15 @@ type FullMovement = Movement & {
   payment_method?: 'CASH' | 'SINPE' | null;
   void_reason?: string | null;
   recipient?: string | null;
+  contributor_name?: string | null;
+  contributors?: { name: string } | null;
   movement_allocations?: Allocation[];
   movement_attachments?: Attachment[];
 };
 
 export default function App() {
   const [session, setSession] = useState<any>(null);
+  const [recoveryMode, setRecoveryMode] = useState(false);
   const [tab, setTab] = useState<Tab>('dashboard');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -63,10 +68,34 @@ export default function App() {
 
   useEffect(() => {
     if (!supabase) return;
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+
+    // Detecta si Supabase está procesando un enlace de recuperación.
+    const recoveryUrl =
+      window.location.hash.includes('type=recovery') ||
+      window.location.search.includes('type=recovery');
+
+    if (recoveryUrl) {
+      setRecoveryMode(true);
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+    });
+
     const {
       data: { subscription }
-    } = supabase.auth.onAuthStateChange((_event, value) => setSession(value));
+    } = supabase.auth.onAuthStateChange((event, value) => {
+      setSession(value);
+
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true);
+      }
+
+      if (event === 'SIGNED_OUT') {
+        setRecoveryMode(false);
+      }
+    });
+
     return () => subscription.unsubscribe();
   }, []);
 
@@ -136,6 +165,19 @@ export default function App() {
   }
 
   if (!isConfigured) return <SetupScreen />;
+
+  // La pantalla de recuperación tiene prioridad sobre el dashboard.
+  if (recoveryMode) {
+    return (
+      <PasswordUpdateScreen
+        onCancel={() => {
+          setRecoveryMode(false);
+          void supabase?.auth.signOut();
+        }}
+      />
+    );
+  }
+
   if (!session) return <AuthScreen />;
 
   async function openDetail(movement: FullMovement) {
@@ -401,13 +443,14 @@ function SetupScreen() {
 }
 
 function AuthScreen() {
-  const [mode, setMode] = useState<'in' | 'up'>('in');
+  const [mode, setMode] = useState<AuthMode>('in');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [org, setOrg] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [messageType, setMessageType] = useState<'success' | 'error'>('success');
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -417,44 +460,89 @@ function AuthScreen() {
     setBusy(true);
     setMessage('');
 
-    if (mode === 'in') {
-      const { error } = await supabase.auth.signInWithPassword({
-        email,
-        password
-      });
+    const cleanEmail = email.trim().toLowerCase();
 
-      if (error) setMessage(error.message);
-    } else {
+    try {
+      if (mode === 'forgot') {
+        const { error } = await supabase.auth.resetPasswordForEmail(
+          cleanEmail,
+          {
+            redirectTo: window.location.origin
+          }
+        );
+
+        if (error) {
+          setMessage(error.message);
+          setMessageType('error');
+        } else {
+          setMessage(
+            'Si existe una cuenta asociada a este correo, recibirás un enlace para restablecer tu contraseña. Revisa también la carpeta de spam.'
+          );
+          setMessageType('success');
+        }
+
+        return;
+      }
+
+      if (mode === 'in') {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password
+        });
+
+        if (error) {
+          setMessage('No se pudo iniciar sesión. Verifica tu correo y contraseña.');
+          setMessageType('error');
+        }
+
+        return;
+      }
+
       const { data, error } = await supabase.auth.signUp({
-        email,
+        email: cleanEmail,
         password,
         options: {
           data: {
-            full_name: name,
-            organization_name: org
+            full_name: name.trim(),
+            organization_name: org.trim()
           }
         }
       });
 
       if (error) {
         setMessage(error.message);
+        setMessageType('error');
       } else if (!data.session) {
         setMessage('Revisa tu correo para confirmar la cuenta. Luego inicia sesión.');
+        setMessageType('success');
       } else {
         setMessage('Cuenta creada. Ya puedes iniciar sesión.');
+        setMessageType('success');
       }
+    } finally {
+      setBusy(false);
     }
-
-    setBusy(false);
   }
+
+  const title =
+    mode === 'in'
+      ? 'Bienvenido de nuevo'
+      : mode === 'up'
+        ? 'Crear acceso'
+        : 'Recuperar contraseña';
 
   return (
     <div className="center-screen">
       <form className="auth-card" onSubmit={submit}>
         <div className="brand-mark large">T</div>
 
-        <h1>{mode === 'in' ? 'Bienvenido de nuevo' : 'Crear acceso'}</h1>
-        <p>Control compartido y ordenado de los fondos.</p>
+        <h1>{title}</h1>
+
+        <p>
+          {mode === 'forgot'
+            ? 'Ingresa tu correo y te enviaremos un enlace para restablecer tu contraseña.'
+            : 'Control compartido y ordenado de los fondos.'}
+        </p>
 
         {mode === 'up' && (
           <>
@@ -464,6 +552,7 @@ function AuthScreen() {
                 required
                 value={name}
                 onChange={(event) => setName(event.target.value)}
+                autoComplete="name"
               />
             </label>
 
@@ -485,42 +574,208 @@ function AuthScreen() {
             required
             value={email}
             onChange={(event) => setEmail(event.target.value)}
+            autoComplete="email"
           />
         </label>
 
-        <label>
-          Contraseña
-          <input
-            type="password"
-            minLength={8}
-            required
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-          />
-        </label>
+        {mode !== 'forgot' && (
+          <label>
+            Contraseña
+            <input
+              type="password"
+              minLength={8}
+              required
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete={mode === 'in' ? 'current-password' : 'new-password'}
+            />
+          </label>
+        )}
 
-        {message && <div className="alert">{message}</div>}
+        {message && (
+          <div className={`alert ${messageType === 'error' ? 'error' : 'success'}`}>
+            {message}
+          </div>
+        )}
 
         <button className="button primary full" disabled={busy}>
           {busy
             ? 'Procesando…'
             : mode === 'in'
               ? 'Iniciar sesión'
-              : 'Crear cuenta'}
+              : mode === 'up'
+                ? 'Crear cuenta'
+                : 'Enviar enlace de recuperación'}
         </button>
+
+        {mode === 'in' && (
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => {
+              setMode('forgot');
+              setMessage('');
+            }}
+          >
+            ¿Olvidaste tu contraseña?
+          </button>
+        )}
 
         <button
           type="button"
           className="text-button"
           onClick={() => {
-            setMode(mode === 'in' ? 'up' : 'in');
+            setMode(mode === 'in' || mode === 'forgot' ? 'up' : 'in');
             setMessage('');
+            setPassword('');
           }}
         >
-          {mode === 'in'
-            ? '¿Primera vez? Crear cuenta'
-            : 'Ya tengo cuenta. Iniciar sesión'}
+          {mode === 'up'
+            ? 'Ya tengo cuenta. Iniciar sesión'
+            : '¿Primera vez? Crear cuenta'}
         </button>
+
+        {mode === 'forgot' && (
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => {
+              setMode('in');
+              setMessage('');
+            }}
+          >
+            Volver al inicio de sesión
+          </button>
+        )}
+      </form>
+    </div>
+  );
+}
+
+function PasswordUpdateScreen({
+  onCancel
+}: {
+  onCancel: () => void;
+}) {
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [success, setSuccess] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+
+    if (!supabase) return;
+
+    setMessage('');
+
+    if (password.length < 8) {
+      setMessage('La contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setMessage('Las contraseñas no coinciden.');
+      return;
+    }
+
+    setBusy(true);
+
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password
+      });
+
+      if (error) {
+        setMessage(error.message);
+        return;
+      }
+
+      setSuccess(true);
+      setMessage('Tu contraseña se actualizó correctamente.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function finish() {
+    await supabase?.auth.signOut();
+    onCancel();
+  }
+
+  return (
+    <div className="center-screen">
+      <form className="auth-card" onSubmit={submit}>
+        <div className="brand-mark large">T</div>
+
+        <h1>Nueva contraseña</h1>
+
+        <p>
+          {success
+            ? 'Tu contraseña ya fue actualizada. Puedes volver al inicio de sesión.'
+            : 'Establece una nueva contraseña para tu cuenta.'}
+        </p>
+
+        {!success && (
+          <>
+            <label>
+              Nueva contraseña
+              <input
+                type="password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder="Mínimo 8 caracteres"
+              />
+            </label>
+
+            <label>
+              Confirmar nueva contraseña
+              <input
+                type="password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.target.value)}
+                placeholder="Repite la nueva contraseña"
+              />
+            </label>
+          </>
+        )}
+
+        {message && (
+          <div className={`alert ${success ? 'success' : 'error'}`}>
+            {message}
+          </div>
+        )}
+
+        {success ? (
+          <button
+            type="button"
+            className="button primary full"
+            onClick={finish}
+          >
+            Volver al inicio de sesión
+          </button>
+        ) : (
+          <>
+            <button className="button primary full" disabled={busy}>
+              {busy ? 'Actualizando…' : 'Guardar nueva contraseña'}
+            </button>
+
+            <button
+              type="button"
+              className="text-button"
+              onClick={onCancel}
+            >
+              Cancelar y volver
+            </button>
+          </>
+        )}
       </form>
     </div>
   );
@@ -668,9 +923,7 @@ function Dashboard({
       return movement.recipient || 'No especificado';
     }
 
-    function buildRows(
-      rows: typeof activityMovements
-    ) {
+    function buildRows(rows: typeof activityMovements) {
       return rows.map(({ movement, allocation }) => [
         dateLabel(movement.movement_date),
         getPerson(movement),
@@ -684,7 +937,6 @@ function Dashboard({
       ]);
     }
 
-    // Encabezado del reporte
     doc.setFontSize(19);
     doc.setFont('helvetica', 'bold');
     doc.text('Reporte de actividad', 14, 18);
@@ -697,7 +949,6 @@ function Dashboard({
     doc.setTextColor(100);
     doc.text(`Generado: ${generatedAt}`, 14, 34);
 
-    // Resumen financiero
     autoTable(doc, {
       startY: 42,
       head: [[
@@ -729,7 +980,6 @@ function Dashboard({
 
     let currentY = (doc as any).lastAutoTable.finalY + 12;
 
-    // Tabla de entradas
     doc.setFontSize(13);
     doc.setTextColor(0);
     doc.setFont('helvetica', 'bold');
@@ -773,21 +1023,17 @@ function Dashboard({
         if (
           data.section === 'body' &&
           data.row.index < incomeRows.length &&
-          data.column.index === 5
+          data.column.index === 5 &&
+          data.cell.raw === 'Anulado'
         ) {
-          const status = data.cell.raw;
-
-          if (status === 'Anulado') {
-            data.cell.styles.textColor = [180, 50, 50];
-            data.cell.styles.fontStyle = 'bold';
-          }
+          data.cell.styles.textColor = [180, 50, 50];
+          data.cell.styles.fontStyle = 'bold';
         }
       }
     });
 
     currentY = (doc as any).lastAutoTable.finalY + 12;
 
-    // Tabla de salidas
     if (currentY > 175) {
       doc.addPage();
       currentY = 20;
@@ -836,19 +1082,15 @@ function Dashboard({
         if (
           data.section === 'body' &&
           data.row.index < expenseRows.length &&
-          data.column.index === 5
+          data.column.index === 5 &&
+          data.cell.raw === 'Anulado'
         ) {
-          const status = data.cell.raw;
-
-          if (status === 'Anulado') {
-            data.cell.styles.textColor = [180, 50, 50];
-            data.cell.styles.fontStyle = 'bold';
-          }
+          data.cell.styles.textColor = [180, 50, 50];
+          data.cell.styles.fontStyle = 'bold';
         }
       }
     });
 
-    // Numeración de páginas
     const pageCount = doc.getNumberOfPages();
 
     for (let page = 1; page <= pageCount; page++) {
@@ -862,7 +1104,6 @@ function Dashboard({
       );
     }
 
-    // Nombre seguro del archivo
     const safeName = fund.name
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
@@ -903,13 +1144,7 @@ function Dashboard({
 
             <div className="activity-balance">
               <span>Saldo</span>
-              <strong
-                className={
-                  balance >= 0
-                    ? 'amount-positive'
-                    : 'amount-negative'
-                }
-              >
+              <strong className={balance >= 0 ? 'amount-positive' : 'amount-negative'}>
                 {money(balance)}
               </strong>
             </div>
@@ -1348,8 +1583,8 @@ function MovementPage({
                       <b>
                         {isIncome
                           ? movement.contributor_name ||
-                          movement.contributors?.name ||
-                          'No especificado'
+                            movement.contributors?.name ||
+                            'No especificado'
                           : movement.description}
                       </b>
                     </td>
@@ -1363,8 +1598,7 @@ function MovementPage({
 
                     <td>
                       <span
-                        className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'
-                          }`}
+                        className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}
                       >
                         {movement.status === 'POSTED' ? 'Activo' : 'Anulado'}
                       </span>
@@ -1442,9 +1676,9 @@ function MovementDetail({
           return error || !data
             ? null
             : {
-              fileName: attachment.file_name,
-              url: data.signedUrl
-            };
+                fileName: attachment.file_name,
+                url: data.signedUrl
+              };
         })
       );
 
@@ -1537,8 +1771,8 @@ function MovementDetail({
             value={
               movement.kind === 'INCOME'
                 ? movement.contributor_name ||
-                movement.contributors?.name ||
-                '—'
+                  movement.contributors?.name ||
+                  '—'
                 : movement.recipient || '—'
             }
           />
@@ -1582,8 +1816,7 @@ function MovementDetail({
 
         <div className="form-actions">
           <span
-            className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'
-              }`}
+            className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}
           >
             {movement.status === 'POSTED' ? 'Activo' : 'Anulado'}
           </span>
@@ -1626,9 +1859,7 @@ function ActivitiesPanel({
   async function add(event: FormEvent) {
     event.preventDefault();
 
-    if (!supabase) return;
-
-    if (!name.trim()) return;
+    if (!supabase || !name.trim()) return;
 
     setBusy(true);
 
@@ -1709,9 +1940,7 @@ function ActivitiesPanel({
               <small>{row.description || 'Sin descripción'}</small>
             </div>
 
-            <span
-              className={`status ${row.active ? 'posted' : 'void'}`}
-            >
+            <span className={`status ${row.active ? 'posted' : 'void'}`}>
               {row.active ? 'Activa' : 'Inactiva'}
             </span>
 
@@ -1831,9 +2060,7 @@ function AccountsPanel({
               </small>
             </div>
 
-            <span
-              className={`status ${row.active ? 'posted' : 'void'}`}
-            >
+            <span className={`status ${row.active ? 'posted' : 'void'}`}>
               {row.active ? 'Activa' : 'Inactiva'}
             </span>
 
