@@ -1,4 +1,3 @@
-
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { supabase, isConfigured } from './lib/supabase';
 import { dateLabel, money, today } from './lib/format';
@@ -8,10 +7,10 @@ import autoTable from 'jspdf-autotable';
 import {
   LayoutDashboard, ArrowDownLeft, ArrowUpRight, Landmark, LogOut,
   Plus, Paperclip, Menu, X, RefreshCw, Eye, Ban, FileDown, Search,
-  FolderKanban
+  FolderKanban, Settings, Copy, Link2, ShieldCheck
 } from 'lucide-react';
 
-type Tab = 'dashboard' | 'income' | 'expense' | 'activities' | 'accounts';
+type Tab = 'dashboard' | 'income' | 'expense' | 'activities' | 'accounts' | 'settings';
 type StatusFilter = 'POSTED' | 'VOID';
 type AuthMode = 'in' | 'up' | 'forgot';
 
@@ -20,7 +19,8 @@ const tabs = [
   { id: 'income' as const, label: 'Entradas', icon: ArrowDownLeft },
   { id: 'expense' as const, label: 'Salidas', icon: ArrowUpRight },
   { id: 'activities' as const, label: 'Actividades', icon: FolderKanban },
-  { id: 'accounts' as const, label: 'Cuentas', icon: Landmark }
+  { id: 'accounts' as const, label: 'Cuentas', icon: Landmark },
+  { id: 'settings' as const, label: 'Configuración', icon: Settings }
 ];
 
 type Allocation = {
@@ -66,17 +66,25 @@ export default function App() {
   const [voidTarget, setVoidTarget] = useState<FullMovement | null>(null);
   const [voidReason, setVoidReason] = useState('');
 
+  const [userRole, setUserRole] = useState<string | null>(null);
+  const [hasPublicLink, setHasPublicLink] = useState(false);
+  const [publicLink, setPublicLink] = useState('');
+  const [linkBusy, setLinkBusy] = useState(false);
+
+  // Detecta si la URL corresponde a un Resumen público.
+  const publicToken = useMemo(() => {
+    const match = window.location.pathname.match(/^\/public\/([^/]+)\/?$/);
+    return match?.[1] || null;
+  }, []);
+
   useEffect(() => {
     if (!supabase) return;
 
-    // Detecta si Supabase está procesando un enlace de recuperación.
     const recoveryUrl =
       window.location.hash.includes('type=recovery') ||
       window.location.search.includes('type=recovery');
 
-    if (recoveryUrl) {
-      setRecoveryMode(true);
-    }
+    if (recoveryUrl) setRecoveryMode(true);
 
     supabase.auth.getSession().then(({ data }) => {
       setSession(data.session);
@@ -87,13 +95,8 @@ export default function App() {
     } = supabase.auth.onAuthStateChange((event, value) => {
       setSession(value);
 
-      if (event === 'PASSWORD_RECOVERY') {
-        setRecoveryMode(true);
-      }
-
-      if (event === 'SIGNED_OUT') {
-        setRecoveryMode(false);
-      }
+      if (event === 'PASSWORD_RECOVERY') setRecoveryMode(true);
+      if (event === 'SIGNED_OUT') setRecoveryMode(false);
     });
 
     return () => subscription.unsubscribe();
@@ -105,7 +108,7 @@ export default function App() {
     setLoading(true);
     setError('');
 
-    const [f, a, m, org] = await Promise.all([
+    const [f, a, m, org, member] = await Promise.all([
       supabase.from('funds')
         .select('id,name,description,active')
         .order('created_at'),
@@ -140,10 +143,17 @@ export default function App() {
       supabase.from('organizations')
         .select('name')
         .limit(1)
+        .maybeSingle(),
+
+      supabase.from('organization_members')
+        .select('role')
+        .eq('user_id', session.user.id)
+        .limit(1)
         .maybeSingle()
     ]);
 
-    const firstError = [f, a, m, org].find((result) => result.error)?.error;
+    const firstError = [f, a, m, org, member]
+      .find((result) => result.error)?.error;
 
     if (firstError) setError(firstError.message);
 
@@ -152,6 +162,22 @@ export default function App() {
     setMovements((m.data || []) as FullMovement[]);
 
     if (org.data?.name) setOrgName(org.data.name);
+
+    const role = member.data?.role || null;
+    setUserRole(role);
+
+    if (role === 'owner' || role === 'admin') {
+      const { data: linkStatus, error: statusError } =
+        await supabase.rpc('get_public_summary_link_status');
+
+      if (statusError) {
+        setError(statusError.message);
+      } else {
+        setHasPublicLink(Boolean(linkStatus?.[0]?.has_active_link));
+      }
+    } else {
+      setHasPublicLink(false);
+    }
 
     setLoading(false);
   }
@@ -164,9 +190,76 @@ export default function App() {
     await supabase?.auth.signOut();
   }
 
+  async function generatePublicLink() {
+    if (!supabase) return;
+
+    setLinkBusy(true);
+    setError('');
+    setNotice('');
+
+    const { data, error: rpcError } =
+      await supabase.rpc('create_public_summary_link');
+
+    if (rpcError || !data) {
+      setError(rpcError?.message || 'No se pudo generar el enlace.');
+      setLinkBusy(false);
+      return;
+    }
+
+    const url = `${window.location.origin}/public/${data}`;
+
+    setPublicLink(url);
+    setHasPublicLink(true);
+    setNotice('El enlace público se generó correctamente. Cópialo y compártelo.');
+    setLinkBusy(false);
+  }
+
+  async function revokePublicLink() {
+    if (!supabase) return;
+
+    const confirmed = window.confirm(
+      '¿Deseas revocar el enlace público? Las personas que lo tengan ya no podrán consultar el Resumen.'
+    );
+
+    if (!confirmed) return;
+
+    setLinkBusy(true);
+    setError('');
+    setNotice('');
+
+    const { error: rpcError } =
+      await supabase.rpc('revoke_public_summary_link');
+
+    if (rpcError) {
+      setError(rpcError.message);
+    } else {
+      setHasPublicLink(false);
+      setPublicLink('');
+      setNotice('El enlace público fue revocado correctamente.');
+    }
+
+    setLinkBusy(false);
+  }
+
+  async function copyPublicLink() {
+    if (!publicLink) return;
+
+    try {
+      await navigator.clipboard.writeText(publicLink);
+      setNotice('Enlace copiado correctamente.');
+      setError('');
+    } catch {
+      setError('No se pudo copiar el enlace. Puedes seleccionarlo manualmente.');
+    }
+  }
+
   if (!isConfigured) return <SetupScreen />;
 
-  // La pantalla de recuperación tiene prioridad sobre el dashboard.
+  // La ruta pública no requiere sesión.
+  if (publicToken) {
+    return <PublicSummaryScreen token={publicToken} />;
+  }
+
   if (recoveryMode) {
     return (
       <PasswordUpdateScreen
@@ -349,6 +442,18 @@ export default function App() {
           {tab === 'accounts' && (
             <AccountsPanel rows={accounts} reload={loadAll} />
           )}
+
+          {tab === 'settings' && (
+            <SettingsPanel
+              userRole={userRole}
+              hasPublicLink={hasPublicLink}
+              publicLink={publicLink}
+              busy={linkBusy}
+              onGenerate={generatePublicLink}
+              onCopy={copyPublicLink}
+              onRevoke={revokePublicLink}
+            />
+          )}
         </div>
 
         <footer>
@@ -454,7 +559,6 @@ function AuthScreen() {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-
     if (!supabase) return;
 
     setBusy(true);
@@ -466,9 +570,7 @@ function AuthScreen() {
       if (mode === 'forgot') {
         const { error } = await supabase.auth.resetPasswordForEmail(
           cleanEmail,
-          {
-            redirectTo: window.location.origin
-          }
+          { redirectTo: window.location.origin }
         );
 
         if (error) {
@@ -480,7 +582,6 @@ function AuthScreen() {
           );
           setMessageType('success');
         }
-
         return;
       }
 
@@ -494,7 +595,6 @@ function AuthScreen() {
           setMessage('No se pudo iniciar sesión. Verifica tu correo y contraseña.');
           setMessageType('error');
         }
-
         return;
       }
 
@@ -535,9 +635,7 @@ function AuthScreen() {
     <div className="center-screen">
       <form className="auth-card" onSubmit={submit}>
         <div className="brand-mark large">T</div>
-
         <h1>{title}</h1>
-
         <p>
           {mode === 'forgot'
             ? 'Ingresa tu correo y te enviaremos un enlace para restablecer tu contraseña.'
@@ -652,11 +750,7 @@ function AuthScreen() {
   );
 }
 
-function PasswordUpdateScreen({
-  onCancel
-}: {
-  onCancel: () => void;
-}) {
+function PasswordUpdateScreen({ onCancel }: { onCancel: () => void }) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -665,7 +759,6 @@ function PasswordUpdateScreen({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-
     if (!supabase) return;
 
     setMessage('');
@@ -683,9 +776,7 @@ function PasswordUpdateScreen({
     setBusy(true);
 
     try {
-      const { error } = await supabase.auth.updateUser({
-        password
-      });
+      const { error } = await supabase.auth.updateUser({ password });
 
       if (error) {
         setMessage(error.message);
@@ -708,9 +799,7 @@ function PasswordUpdateScreen({
     <div className="center-screen">
       <form className="auth-card" onSubmit={submit}>
         <div className="brand-mark large">T</div>
-
         <h1>Nueva contraseña</h1>
-
         <p>
           {success
             ? 'Tu contraseña ya fue actualizada. Puedes volver al inicio de sesión.'
@@ -754,11 +843,7 @@ function PasswordUpdateScreen({
         )}
 
         {success ? (
-          <button
-            type="button"
-            className="button primary full"
-            onClick={finish}
-          >
+          <button type="button" className="button primary full" onClick={finish}>
             Volver al inicio de sesión
           </button>
         ) : (
@@ -766,12 +851,7 @@ function PasswordUpdateScreen({
             <button className="button primary full" disabled={busy}>
               {busy ? 'Actualizando…' : 'Guardar nueva contraseña'}
             </button>
-
-            <button
-              type="button"
-              className="text-button"
-              onClick={onCancel}
-            >
+            <button type="button" className="text-button" onClick={onCancel}>
               Cancelar y volver
             </button>
           </>
@@ -781,16 +861,246 @@ function PasswordUpdateScreen({
   );
 }
 
+function SettingsPanel({
+  userRole,
+  hasPublicLink,
+  publicLink,
+  busy,
+  onGenerate,
+  onCopy,
+  onRevoke
+}: {
+  userRole: string | null;
+  hasPublicLink: boolean;
+  publicLink: string;
+  busy: boolean;
+  onGenerate: () => void;
+  onCopy: () => void;
+  onRevoke: () => void;
+}) {
+  const canManage = userRole === 'owner' || userRole === 'admin';
+
+  return (
+    <>
+      <div className="section-intro">
+        <div>
+          <h2>Configuración</h2>
+          <p>Administra las opciones de acceso y consulta de tu organización.</p>
+        </div>
+      </div>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>
+              <Link2 size={18} /> Enlace público del Resumen
+            </h3>
+            <p>
+              Comparte una vista de solo consulta con las tarjetas del Resumen y
+              la descarga de sus reportes PDF.
+            </p>
+          </div>
+          <ShieldCheck size={25} />
+        </div>
+
+        {!canManage ? (
+          <div className="alert">
+            Solo las personas con rol de propietario o administrador pueden
+            administrar el enlace público.
+          </div>
+        ) : (
+          <>
+            <div className="info-note">
+              <b>Acceso permitido:</b> consultar las tarjetas del Resumen y
+              descargar los reportes PDF. El enlace no permite registrar,
+              modificar ni anular movimientos, ni entrar a otras secciones.
+            </div>
+
+            <div className="catalog-row">
+              <div>
+                <b>Estado del enlace</b>
+                <small>
+                  {hasPublicLink
+                    ? 'Hay un enlace público activo.'
+                    : 'No hay un enlace público activo.'}
+                </small>
+              </div>
+
+              <span className={`status ${hasPublicLink ? 'posted' : 'void'}`}>
+                {hasPublicLink ? 'Activo' : 'Inactivo'}
+              </span>
+            </div>
+
+            {publicLink && (
+              <label className="public-link-field">
+                Enlace público generado
+                <input
+                  readOnly
+                  value={publicLink}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+              </label>
+            )}
+
+            {hasPublicLink && !publicLink && (
+              <div className="alert">
+                El enlace está activo, pero por seguridad no se puede recuperar
+                el token después de salir de esta pantalla. Si no guardaste la
+                dirección, genera uno nuevo; el anterior quedará invalidado.
+              </div>
+            )}
+
+            <div className="form-actions">
+              {publicLink && (
+                <button
+                  className="button secondary"
+                  onClick={onCopy}
+                  disabled={busy}
+                >
+                  <Copy size={16} />
+                  Copiar enlace
+                </button>
+              )}
+
+              <button
+                className="button primary"
+                onClick={onGenerate}
+                disabled={busy}
+              >
+                <Link2 size={16} />
+                {busy
+                  ? 'Procesando…'
+                  : hasPublicLink
+                    ? 'Generar nuevo enlace'
+                    : 'Generar enlace público'}
+              </button>
+
+              {hasPublicLink && (
+                <button
+                  className="button danger-button"
+                  onClick={onRevoke}
+                  disabled={busy}
+                >
+                  Revocar enlace
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </section>
+    </>
+  );
+}
+
+function PublicSummaryScreen({ token }: { token: string }) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [orgName, setOrgName] = useState('Resumen público');
+  const [funds, setFunds] = useState<Fund[]>([]);
+  const [movements, setMovements] = useState<FullMovement[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadPublicSummary() {
+      if (!supabase) {
+        setError('No se pudo conectar con el servicio.');
+        setLoading(false);
+        return;
+      }
+
+      const { data, error: rpcError } = await supabase.rpc(
+        'get_public_summary',
+        { p_token: token }
+      );
+
+      if (cancelled) return;
+
+      if (rpcError || !data) {
+        setError(
+          'Este enlace no está disponible. Puede haber sido revocado o ya no ser válido.'
+        );
+        setLoading(false);
+        return;
+      }
+
+      setOrgName(data.organization_name || 'Resumen público');
+
+      setFunds(
+        (data.funds || []).map((fund: any) => ({
+          id: fund.id,
+          name: fund.name,
+          description: null,
+          active: true
+        })) as Fund[]
+      );
+
+      setMovements((data.movements || []) as FullMovement[]);
+      setLoading(false);
+    }
+
+    void loadPublicSummary();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  if (loading) {
+    return (
+      <div className="center-screen">
+        <div className="auth-card">
+          <div className="brand-mark large">T</div>
+          <h1>Abriendo Resumen</h1>
+          <p>Estamos cargando la información disponible.</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="center-screen">
+        <div className="auth-card">
+          <div className="brand-mark large">T</div>
+          <h1>Enlace no disponible</h1>
+          <p>{error}</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="public-summary-shell">
+    
+
+      <main className="public-summary-content">
+
+        <Dashboard
+          funds={funds}
+          accounts={[]}
+          movements={movements}
+          setTab={() => {}}
+          readOnly
+        />
+
+      </main>
+    </div>
+  );
+}
+
 function Dashboard({
   funds,
   accounts,
   movements,
-  setTab
+  setTab,
+  readOnly = false
 }: {
   funds: Fund[];
   accounts: Account[];
   movements: FullMovement[];
   setTab: (tab: Tab) => void;
+  readOnly?: boolean;
 }) {
   const cards = useMemo(
     () =>
@@ -848,10 +1158,7 @@ function Dashboard({
     const activityMovements = movements.flatMap((movement) =>
       (movement.movement_allocations || [])
         .filter((allocation) => allocation.fund_id === fund.id)
-        .map((allocation) => ({
-          movement,
-          allocation
-        }))
+        .map((allocation) => ({ movement, allocation }))
     );
 
     const incomeRows = activityMovements.filter(
@@ -1135,7 +1442,6 @@ function Dashboard({
                 <small>Entradas</small>
                 <b className="amount-positive">{money(income)}</b>
               </div>
-
               <div>
                 <small>Salidas</small>
                 <b className="amount-negative">{money(expense)}</b>
@@ -1163,23 +1469,20 @@ function Dashboard({
 
         {!cards.length && (
           <div className="panel">
-            <Empty text="Todavía no hay actividades activas. Puedes crear una desde la sección Actividades." />
-            <button
-              className="button primary"
-              onClick={() => setTab('activities')}
-            >
-              <Plus size={16} />
-              Administrar actividades
-            </button>
+            <Empty text="Todavía no hay actividades activas." />
+            {!readOnly && (
+              <button
+                className="button primary"
+                onClick={() => setTab('activities')}
+              >
+                <Plus size={16} />
+                Administrar actividades
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      <div className="info-note">
-        <b>Nota:</b> los saldos se calculan con registros publicados y
-        asignaciones de cada actividad. Los movimientos anulados no se
-        contabilizan.
-      </div>
     </>
   );
 }
@@ -1229,7 +1532,6 @@ function MovementPage({
 
   async function save(event: FormEvent) {
     event.preventDefault();
-
     if (!supabase) return;
 
     if (!fundId || !accountId) {
@@ -1268,10 +1570,7 @@ function MovementPage({
       ]
     };
 
-    const { data, error } = await supabase.rpc(
-      'create_movement',
-      payload
-    );
+    const { data, error } = await supabase.rpc('create_movement', payload);
 
     if (error || !data) {
       notify(error?.message || 'No se pudo guardar el registro.');
@@ -1292,16 +1591,13 @@ function MovementPage({
       if (upload.error) {
         attachmentWarning = ` El registro se guardó, pero falló el comprobante: ${upload.error.message}`;
       } else {
-        const metadata = await supabase.rpc(
-          'register_movement_attachment',
-          {
-            p_movement_id: data,
-            p_path: path,
-            p_file_name: file.name,
-            p_mime_type: file.type,
-            p_size: file.size
-          }
-        );
+        const metadata = await supabase.rpc('register_movement_attachment', {
+          p_movement_id: data,
+          p_path: path,
+          p_file_name: file.name,
+          p_mime_type: file.type,
+          p_size: file.size
+        });
 
         if (metadata.error) {
           attachmentWarning = ` El registro se guardó, pero no se guardó la referencia del comprobante: ${metadata.error.message}`;
@@ -1319,7 +1615,6 @@ function MovementPage({
     setBusy(false);
 
     notify(`Registro guardado correctamente.${attachmentWarning}`);
-
     await reload();
   }
 
@@ -1355,7 +1650,6 @@ function MovementPage({
               <h3>{isIncome ? 'Nueva entrada' : 'Nueva salida'}</h3>
               <p>Completa la información del registro.</p>
             </div>
-
             <button
               type="button"
               className="icon-btn"
@@ -1439,13 +1733,9 @@ function MovementPage({
                 onChange={(event) => setFundId(event.target.value)}
               >
                 <option value="">Selecciona una actividad</option>
-                {funds
-                  .filter((fund) => fund.active)
-                  .map((fund) => (
-                    <option key={fund.id} value={fund.id}>
-                      {fund.name}
-                    </option>
-                  ))}
+                {funds.filter((fund) => fund.active).map((fund) => (
+                  <option key={fund.id} value={fund.id}>{fund.name}</option>
+                ))}
               </select>
             </label>
 
@@ -1457,13 +1747,11 @@ function MovementPage({
                 onChange={(event) => setAccountId(event.target.value)}
               >
                 <option value="">Selecciona una cuenta</option>
-                {accounts
-                  .filter((account) => account.active)
-                  .map((account) => (
-                    <option key={account.id} value={account.id}>
-                      {account.name} - {account.institution || 'Método no definido'}
-                    </option>
-                  ))}
+                {accounts.filter((account) => account.active).map((account) => (
+                  <option key={account.id} value={account.id}>
+                    {account.name} - {account.institution || 'Método no definido'}
+                  </option>
+                ))}
               </select>
             </label>
 
@@ -1473,9 +1761,7 @@ function MovementPage({
               <input
                 type="file"
                 accept="image/jpeg,image/png,image/webp,application/pdf"
-                onChange={(event) =>
-                  setFile(event.target.files?.[0] || null)
-                }
+                onChange={(event) => setFile(event.target.files?.[0] || null)}
               />
               {file && <small>{file.name}</small>}
             </label>
@@ -1502,9 +1788,7 @@ function MovementPage({
           >
             <option value="ALL">Todas las actividades</option>
             {funds.map((fund) => (
-              <option key={fund.id} value={fund.id}>
-                {fund.name}
-              </option>
+              <option key={fund.id} value={fund.id}>{fund.name}</option>
             ))}
           </select>
         </label>
@@ -1568,9 +1852,7 @@ function MovementPage({
                       const institution =
                         allocation.accounts?.institution || account?.institution;
 
-                      return institution
-                        ? `${name} - ${institution}`
-                        : name;
+                      return institution ? `${name} - ${institution}` : name;
                     })
                   )
                 ].join(', ');
@@ -1578,7 +1860,6 @@ function MovementPage({
                 return (
                   <tr key={movement.id}>
                     <td>{dateLabel(movement.movement_date)}</td>
-
                     <td>
                       <b>
                         {isIncome
@@ -1588,27 +1869,16 @@ function MovementPage({
                           : movement.description}
                       </b>
                     </td>
-
                     <td>{activityNames || '—'}</td>
                     <td>{accountNames || '—'}</td>
-
-                    <td className="right">
-                      <b>{money(movement.amount)}</b>
-                    </td>
-
+                    <td className="right"><b>{money(movement.amount)}</b></td>
                     <td>
-                      <span
-                        className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}
-                      >
+                      <span className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}>
                         {movement.status === 'POSTED' ? 'Activo' : 'Anulado'}
                       </span>
                     </td>
-
                     <td className="actions-cell">
-                      <button
-                        className="text-button"
-                        onClick={() => onView(movement)}
-                      >
+                      <button className="text-button" onClick={() => onView(movement)}>
                         <Eye size={14} />
                         Ver
                       </button>
@@ -1651,9 +1921,7 @@ function MovementDetail({
   movement: FullMovement;
   onClose: () => void;
 }) {
-  const [proofs, setProofs] = useState<
-    { fileName: string; url: string }[]
-  >([]);
+  const [proofs, setProofs] = useState<{ fileName: string; url: string }[]>([]);
   const [loadingProofs, setLoadingProofs] = useState(false);
 
   useEffect(() => {
@@ -1663,7 +1931,6 @@ function MovementDetail({
       if (!supabase) return;
 
       setLoadingProofs(true);
-
       const attachments = movement.movement_attachments || [];
 
       const values = await Promise.all(
@@ -1675,10 +1942,7 @@ function MovementDetail({
 
           return error || !data
             ? null
-            : {
-                fileName: attachment.file_name,
-                url: data.signedUrl
-              };
+            : { fileName: attachment.file_name, url: data.signedUrl };
         })
       );
 
@@ -1694,20 +1958,15 @@ function MovementDetail({
     }
 
     void loadProofs();
-
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [movement]);
 
   const allocations = movement.movement_allocations || [];
 
   const allocationDetails = allocations.map((allocation) => {
     const fundName = allocation.funds?.name || 'Actividad';
-
     const accountName = allocation.accounts?.name || 'Cuenta';
     const institution = allocation.accounts?.institution;
-
     const fullAccountName = institution
       ? `${accountName} - ${institution}`
       : accountName;
@@ -1729,16 +1988,9 @@ function MovementDetail({
         <div className="modal-head">
           <div>
             <h2>Detalle del registro</h2>
-            <p>
-              {movement.status === 'VOID'
-                ? 'Registro anulado'
-                : 'Registro activo'}
-            </p>
+            <p>{movement.status === 'VOID' ? 'Registro anulado' : 'Registro activo'}</p>
           </div>
-
-          <button className="icon-btn" onClick={onClose}>
-            <X />
-          </button>
+          <button className="icon-btn" onClick={onClose}><X /></button>
         </div>
 
         <div className="detail-grid">
@@ -1746,41 +1998,21 @@ function MovementDetail({
             label="Tipo"
             value={movement.kind === 'INCOME' ? 'Entrada' : 'Salida'}
           />
-
-          <DetailField
-            label="Monto"
-            value={money(movement.amount)}
-          />
-
-          <DetailField
-            label="Fecha"
-            value={dateLabel(movement.movement_date)}
-          />
-
+          <DetailField label="Monto" value={money(movement.amount)} />
+          <DetailField label="Fecha" value={dateLabel(movement.movement_date)} />
           <DetailField
             label="Distribución (actividad · cuenta · monto)"
             value={allocationDetails.join(' | ') || '—'}
           />
-
           <DetailField
-            label={
-              movement.kind === 'INCOME'
-                ? 'Asociado'
-                : 'Quién retira / recibe'
-            }
+            label={movement.kind === 'INCOME' ? 'Asociado' : 'Quién retira / recibe'}
             value={
               movement.kind === 'INCOME'
-                ? movement.contributor_name ||
-                  movement.contributors?.name ||
-                  '—'
+                ? movement.contributor_name || movement.contributors?.name || '—'
                 : movement.recipient || '—'
             }
           />
-
-          <DetailField
-            label="Descripción / motivo"
-            value={movement.description}
-          />
+          <DetailField label="Descripción / motivo" value={movement.description} />
 
           {movement.status === 'VOID' && (
             <DetailField
@@ -1793,14 +2025,10 @@ function MovementDetail({
         <div className="proof-section">
           <h3>Comprobante</h3>
 
-          {loadingProofs && (
-            <p className="muted">Cargando comprobante…</p>
-          )}
+          {loadingProofs && <p className="muted">Cargando comprobante…</p>}
 
           {!loadingProofs && !proofs.length && (
-            <p className="muted">
-              Este registro no tiene comprobante adjunto.
-            </p>
+            <p className="muted">Este registro no tiene comprobante adjunto.</p>
           )}
 
           {proofs.map((proof) => (
@@ -1815,15 +2043,10 @@ function MovementDetail({
         </div>
 
         <div className="form-actions">
-          <span
-            className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}
-          >
+          <span className={`status ${movement.status === 'POSTED' ? 'posted' : 'void'}`}>
             {movement.status === 'POSTED' ? 'Activo' : 'Anulado'}
           </span>
-
-          <button className="button secondary" onClick={onClose}>
-            Cerrar
-          </button>
+          <button className="button secondary" onClick={onClose}>Cerrar</button>
         </div>
       </section>
     </div>
@@ -1858,7 +2081,6 @@ function ActivitiesPanel({
 
   async function add(event: FormEvent) {
     event.preventDefault();
-
     if (!supabase || !name.trim()) return;
 
     setBusy(true);
@@ -1900,9 +2122,7 @@ function ActivitiesPanel({
       <div className="section-intro">
         <div>
           <h2>Actividades</h2>
-          <p>
-            Administra las actividades a las que se asignan las entradas y salidas.
-          </p>
+          <p>Administra las actividades a las que se asignan las entradas y salidas.</p>
         </div>
       </div>
 
@@ -1944,18 +2164,13 @@ function ActivitiesPanel({
               {row.active ? 'Activa' : 'Inactiva'}
             </span>
 
-            <button
-              className="text-button"
-              onClick={() => toggle(row.id, row.active)}
-            >
+            <button className="text-button" onClick={() => toggle(row.id, row.active)}>
               {row.active ? 'Desactivar' : 'Activar'}
             </button>
           </div>
         ))}
 
-        {!rows.length && (
-          <Empty text="Aún no hay actividades. Agrega la primera arriba." />
-        )}
+        {!rows.length && <Empty text="Aún no hay actividades. Agrega la primera arriba." />}
       </div>
     </>
   );
@@ -1974,7 +2189,6 @@ function AccountsPanel({
 
   async function add(event: FormEvent) {
     event.preventDefault();
-
     if (!supabase) return;
 
     setBusy(true);
@@ -2017,9 +2231,7 @@ function AccountsPanel({
       <div className="section-intro">
         <div>
           <h2>Cuentas</h2>
-          <p>
-            Administra las cuentas o medios donde se mantiene el dinero.
-          </p>
+          <p>Administra las cuentas o medios donde se mantiene el dinero.</p>
         </div>
       </div>
 
@@ -2055,27 +2267,20 @@ function AccountsPanel({
           <div className="catalog-row" key={row.id}>
             <div>
               <b>{row.name}</b>
-              <small>
-                Método de pago: {row.institution || 'No definido'}
-              </small>
+              <small>Método de pago: {row.institution || 'No definido'}</small>
             </div>
 
             <span className={`status ${row.active ? 'posted' : 'void'}`}>
               {row.active ? 'Activa' : 'Inactiva'}
             </span>
 
-            <button
-              className="text-button"
-              onClick={() => toggle(row.id, row.active)}
-            >
+            <button className="text-button" onClick={() => toggle(row.id, row.active)}>
               {row.active ? 'Desactivar' : 'Activar'}
             </button>
           </div>
         ))}
 
-        {!rows.length && (
-          <Empty text="Aún no hay cuentas. Agrega la primera arriba." />
-        )}
+        {!rows.length && <Empty text="Aún no hay cuentas. Agrega la primera arriba." />}
       </div>
     </>
   );
