@@ -38,10 +38,11 @@ En `.env` agrega:
 ## Configurar la base de datos
 
 1. En Supabase abre **SQL Editor**.
-2. Ejecuta completo `supabase/migrations/0001_initial_schema.sql`.
-3. En Authentication → URL Configuration configura el Site URL de desarrollo (`http://localhost:5173`) y los Redirect URLs necesarios.
-4. Habilita confirmación de correo o desactívala temporalmente solo en un proyecto de pruebas controlado.
-5. Reinicia la app si cambiaste `.env`.
+2. En una instalación nueva, ejecuta primero `supabase/migrations/0001_initial_schema.sql` y después `supabase/migrations/0002_income_expense_workflow.sql`.
+3. Si ya tenías la versión anterior de Tesorería en uso, NO vuelvas a ejecutar `0001_initial_schema.sql`: ejecuta solamente `0002_income_expense_workflow.sql`.
+4. En Authentication → URL Configuration configura el Site URL de desarrollo (`http://localhost:5173`) y los Redirect URLs necesarios.
+5. Habilita confirmación de correo o desactívala temporalmente solo en un proyecto de pruebas controlado.
+6. Reinicia la app si cambiaste `.env`.
 
 El trigger de Auth crea el perfil y, si la persona se registró con nombre de organización, también crea la organización y la agrega como owner. La pantalla de registro solicita esos datos. Si tu proyecto ya tenía usuarios creados antes de aplicar la migración, crea la organización desde la función `create_organization` después de iniciar sesión (RPC autenticada).
 
@@ -67,7 +68,7 @@ Abre en el teléfono la URL HTTPS que proporciona ngrok. Agrega esa URL temporal
 - Organización compartida con roles de miembro en la base de datos.
 - Catálogos de fondos, cuentas de custodia y aportantes.
 - Libro de movimientos: ingreso, gasto y saldo inicial, con distribución del monto entre una o varias combinaciones de fondo/cuenta.
-- Carga opcional de comprobante en Storage privado.
+- Carga opcional de comprobante en Storage privado (PDF o imagen, máximo 10 MB).
 - Conciliación por cuenta y fecha: saldo esperado vs. saldo reportado, diferencia e historial.
 - Anulación lógica de movimientos con motivo y auditoría.
 - Diseño adaptable a móvil.
@@ -76,11 +77,10 @@ Abre en el teléfono la URL HTTPS que proporciona ngrok. Agrega esa URL temporal
 
 Esta entrega es una **base funcional inicial para pruebas**, no una certificación de producción. Antes de usar dinero real o datos sensibles:
 - Revisa la migración con alguien con experiencia en Supabase/PostgreSQL y ejecuta pruebas de seguridad RLS.
-- La pantalla de movimientos permite distribuciones de ingreso/gasto/saldo inicial. El traslado entre cuentas/fondos se expone en la base mediante `create_transfer`, pero todavía no tiene formulario visual dedicado.
+- La interfaz de Entradas y Salidas asigna cada registro a una actividad y una cuenta. Las antiguas tablas de aportantes y conciliaciones se conservan en Supabase, aunque ya no aparecen en el menú.
 - La invitación y administración de otros miembros se hace desde Supabase Auth y la tabla `organization_members`; esta versión no incluye un panel de invitaciones dentro de la app. No compartas contraseñas. Un owner/admin debe asignar a la persona invitada como miembro.
-- El historial de conciliaciones es de solo lectura desde la interfaz; cada registro conserva el esperado y reportado calculados al guardar.
-- El acceso a comprobantes se restringe al bucket privado y a miembros de la organización. La interfaz sube comprobantes, pero la vista/descarga con URL firmada se debe completar antes de considerar terminado el circuito documental.
-- La versión actual muestra un saldo neto global sumando movimientos; para el control operativo, usa la conciliación por cuenta y el detalle de asignaciones. El desglose de saldo por fondo/cuenta y los reportes exportables quedan para una siguiente iteración.
+- El acceso a comprobantes se restringe al bucket privado y a miembros de la organización. La vista usa enlaces firmados temporales.
+- El Resumen muestra tarjetas por actividad. El botón Descargar PDF abre la impresión del navegador; selecciona «Guardar como PDF» para guardar el reporte.
 - La función de invitación segura debe implementarse con Edge Function o desde el panel de Supabase; nunca se debe colocar `service_role` en el navegador.
 
 ## Agregar una segunda persona tesorera (configuración inicial)
@@ -104,8 +104,8 @@ La persona inicia sesión con su propia cuenta; no comparte sesión ni contrase�
 - `accounts`: dónde se custodia físicamente el dinero (cuenta bancaria u otro medio).
 - `funds`: propósito o destino contable del dinero.
 - `movement_allocations`: asigna importes firmados a combinaciones fondo/cuenta. Por eso varios fondos pueden compartir una cuenta.
-- `contributors`: catálogo de aportantes; cada movimiento de ingreso puede relacionarse con una persona.
-- `reconciliations`: fotografía histórica del saldo esperado y el saldo reportado a una fecha de corte. No modifica el libro.
+- `contributors`: catálogo histórico de aportantes; la nueva interfaz guarda el nombre del asociado directamente en `movements.contributor_name`.
+- `reconciliations`: tabla histórica conservada, aunque la nueva interfaz no muestra conciliaciones.
 - `audit_logs`: eventos de creación y anulación.
 
 ## Build
