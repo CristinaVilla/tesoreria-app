@@ -7,7 +7,7 @@ import autoTable from 'jspdf-autotable';
 import {
   LayoutDashboard, ArrowDownLeft, ArrowUpRight, Landmark, LogOut,
   Plus, Paperclip, Menu, X, RefreshCw, Eye, Ban, FileDown, Search,
-  FolderKanban, Settings, Copy, Link2, ShieldCheck
+  FolderKanban, Settings, Copy, Link2, ShieldCheck, Pencil
 } from 'lucide-react';
 
 type Tab = 'dashboard' | 'income' | 'expense' | 'activities' | 'accounts' | 'settings';
@@ -1509,6 +1509,7 @@ function MovementPage({
   const isIncome = kind === 'INCOME';
 
   const [showForm, setShowForm] = useState(false);
+  const [editTarget, setEditTarget] = useState<FullMovement | null>(null);
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(today());
@@ -1530,6 +1531,43 @@ function MovementPage({
         ))
   );
 
+  function resetForm() {
+    setDescription('');
+    setAmount('');
+    setDate(today());
+    setPerson('');
+    setFundId('');
+    setAccountId('');
+    setFile(null);
+    setEditTarget(null);
+    setShowForm(false);
+  }
+
+  function startEdit(movement: FullMovement) {
+    if (movement.status !== 'POSTED') return;
+
+    const allocation = movement.movement_allocations?.[0];
+    if (!allocation) {
+      notify('No se encontró la actividad y cuenta asociadas al registro.');
+      return;
+    }
+
+    setEditTarget(movement);
+    setDescription(movement.description || '');
+    setAmount(String(Number(movement.amount)));
+    setDate(movement.movement_date);
+    setPerson(
+      isIncome
+        ? movement.contributor_name || movement.contributors?.name || ''
+        : movement.recipient || ''
+    );
+    setFundId(allocation.fund_id);
+    setAccountId(allocation.account_id);
+    setFile(null);
+    setShowForm(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!supabase) return;
@@ -1544,6 +1582,16 @@ function MovementPage({
       return;
     }
 
+    if (isIncome && !person.trim()) {
+      notify('Indica el asociado o persona que deposita.');
+      return;
+    }
+
+    if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) {
+      notify('Ingresa un monto válido mayor que cero.');
+      return;
+    }
+
     if (file && file.size > 10 * 1024 * 1024) {
       notify('El archivo no puede superar 10 MB.');
       return;
@@ -1551,70 +1599,89 @@ function MovementPage({
 
     setBusy(true);
 
-    const payload = {
-      p_kind: kind,
-      p_description: description.trim() ||
-        (isIncome ? `Entrada de ${person.trim()}` : ''),
-      p_amount: Number(amount),
-      p_movement_date: date,
-      p_recipient: isIncome ? null : person.trim(),
-      p_contributor_id: null,
-      p_contributor_name: isIncome ? person.trim() || null : null,
-      p_payment_method: null,
-      p_allocations: [
-        {
-          fund_id: fundId,
-          account_id: accountId,
-          amount: Number(amount)
-        }
-      ]
-    };
+    const cleanDescription = description.trim() ||
+      (isIncome ? `Entrada de ${person.trim()}` : '');
+    const allocations = [{
+      fund_id: fundId,
+      account_id: accountId,
+      amount: Number(amount)
+    }];
 
-    const { data, error } = await supabase.rpc('create_movement', payload);
+    let movementId: string;
+    let saveError: { message: string } | null = null;
 
-    if (error || !data) {
-      notify(error?.message || 'No se pudo guardar el registro.');
+    if (editTarget) {
+      const { error } = await supabase.rpc('update_movement', {
+        p_movement_id: editTarget.id,
+        p_description: cleanDescription,
+        p_amount: Number(amount),
+        p_movement_date: date,
+        p_recipient: isIncome ? null : person.trim(),
+        p_contributor_name: isIncome ? person.trim() : null,
+        p_allocations: allocations
+      });
+      saveError = error;
+      movementId = editTarget.id;
+    } else {
+      const { data, error } = await supabase.rpc('create_movement', {
+        p_kind: kind,
+        p_description: cleanDescription,
+        p_amount: Number(amount),
+        p_movement_date: date,
+        p_recipient: isIncome ? null : person.trim(),
+        p_contributor_id: null,
+        p_contributor_name: isIncome ? person.trim() : null,
+        p_payment_method: null,
+        p_allocations: allocations
+      });
+      saveError = error;
+      movementId = data;
+      if (!error && !data) {
+        saveError = { message: 'No se recibió el identificador del registro.' };
+      }
+    }
+
+    if (saveError) {
+      notify(saveError.message || 'No se pudo guardar el registro.');
       setBusy(false);
       return;
     }
 
     let attachmentWarning = '';
 
+    // Si se selecciona un archivo durante la edición, se agrega como nuevo
+    // comprobante. Los comprobantes anteriores se conservan.
     if (file) {
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `${data}/${crypto.randomUUID()}-${safeName}`;
+      const path = `${movementId}/${crypto.randomUUID()}-${safeName}`;
 
       const upload = await supabase.storage
         .from('movement-proofs')
         .upload(path, file, { upsert: false });
 
       if (upload.error) {
-        attachmentWarning = ` El registro se guardó, pero falló el comprobante: ${upload.error.message}`;
+        attachmentWarning = ` No se pudo subir el comprobante: ${upload.error.message}`;
       } else {
         const metadata = await supabase.rpc('register_movement_attachment', {
-          p_movement_id: data,
+          p_movement_id: movementId,
           p_path: path,
           p_file_name: file.name,
-          p_mime_type: file.type,
+          p_mime_type: file.type || null,
           p_size: file.size
         });
 
         if (metadata.error) {
-          attachmentWarning = ` El registro se guardó, pero no se guardó la referencia del comprobante: ${metadata.error.message}`;
+          await supabase.storage.from('movement-proofs').remove([path]);
+          attachmentWarning = ` El archivo se subió, pero no se pudo registrar su referencia: ${metadata.error.message}`;
         }
       }
     }
 
-    setDescription('');
-    setAmount('');
-    setPerson('');
-    setFundId('');
-    setAccountId('');
-    setFile(null);
-    setShowForm(false);
+    const wasEditing = Boolean(editTarget);
+    resetForm();
     setBusy(false);
 
-    notify(`Registro guardado correctamente.${attachmentWarning}`);
+    notify(`${wasEditing ? 'Registro actualizado' : 'Registro guardado'} correctamente.${attachmentWarning}`);
     await reload();
   }
 
@@ -1632,7 +1699,10 @@ function MovementPage({
 
         <button
           className="button primary"
-          onClick={() => setShowForm((value) => !value)}
+          onClick={() => {
+            if (showForm) resetForm();
+            else setShowForm(true);
+          }}
         >
           <Plus size={17} />
           {showForm
@@ -1647,13 +1717,13 @@ function MovementPage({
         <form className="panel form-panel" onSubmit={save}>
           <div className="panel-head">
             <div>
-              <h3>{isIncome ? 'Nueva entrada' : 'Nueva salida'}</h3>
-              <p>Completa la información del registro.</p>
+              <h3>{editTarget ? (isIncome ? 'Editar entrada' : 'Editar salida') : (isIncome ? 'Nueva entrada' : 'Nueva salida')}</h3>
+              <p>{editTarget ? 'Actualiza los datos o agrega el comprobante que faltaba.' : 'Completa la información del registro.'}</p>
             </div>
             <button
               type="button"
               className="icon-btn"
-              onClick={() => setShowForm(false)}
+              onClick={resetForm}
             >
               <X />
             </button>
@@ -1733,7 +1803,7 @@ function MovementPage({
                 onChange={(event) => setFundId(event.target.value)}
               >
                 <option value="">Selecciona una actividad</option>
-                {funds.filter((fund) => fund.active).map((fund) => (
+                {funds.filter((fund) => fund.active || fund.id === fundId).map((fund) => (
                   <option key={fund.id} value={fund.id}>{fund.name}</option>
                 ))}
               </select>
@@ -1747,7 +1817,7 @@ function MovementPage({
                 onChange={(event) => setAccountId(event.target.value)}
               >
                 <option value="">Selecciona una cuenta</option>
-                {accounts.filter((account) => account.active).map((account) => (
+                {accounts.filter((account) => account.active || account.id === accountId).map((account) => (
                   <option key={account.id} value={account.id}>
                     {account.name} - {account.institution || 'Método no definido'}
                   </option>
@@ -1763,16 +1833,24 @@ function MovementPage({
                 accept="image/jpeg,image/png,image/webp,application/pdf"
                 onChange={(event) => setFile(event.target.files?.[0] || null)}
               />
-              {file && <small>{file.name}</small>}
+              {file && <small>Nuevo archivo: {file.name}</small>}
+              {editTarget && (editTarget.movement_attachments || []).length > 0 && (
+                <small>
+                  Comprobante(s) actual(es): {(editTarget.movement_attachments || []).map((item) => item.file_name).join(', ')}. Se conservarán.
+                </small>
+              )}
+              {editTarget && !(editTarget.movement_attachments || []).length && (
+                <small>Este registro todavía no tiene comprobante.</small>
+              )}
             </label>
           </div>
 
           <div className="form-actions">
             <span className="muted">
-              El comprobante es opcional. Máximo 10 MB.
+              El comprobante es opcional. Máximo 10 MB. Si agregas uno nuevo, los anteriores se conservan.
             </span>
             <button className="button primary" disabled={busy}>
-              {busy ? 'Guardando…' : 'Guardar registro'}
+              {busy ? 'Guardando…' : editTarget ? 'Guardar cambios' : 'Guardar registro'}
             </button>
           </div>
         </form>
@@ -1882,6 +1960,16 @@ function MovementPage({
                         <Eye size={14} />
                         Ver
                       </button>
+
+                      {movement.status === 'POSTED' && (
+                        <button
+                          className="text-button"
+                          onClick={() => startEdit(movement)}
+                        >
+                          <Pencil size={14} />
+                          Editar
+                        </button>
+                      )}
 
                       {movement.status === 'POSTED' && (
                         <button
